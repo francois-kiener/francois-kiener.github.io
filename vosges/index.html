@@ -1,0 +1,957 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<!--
+  Fond animé des Vosges. Ouvrir dans un navigateur, puis double-clic pour le plein écran.
+  C : horloge   M : lever, midi, coucher, minuit, heure réelle   T : 24 h en 90 s
+    E : événement suivant
+  W : essai des météos, puis retour à la vraie
+  S : neige   N : maintenant   F : plein écran   P : mode éco (moins d'images par seconde)
+  Réglages dans le script : FPS, EVENT_FPS, ECO_FPS, EVERY, CLOCK_SIZE, CLOCK_BASE
+  Au doigt : toucher pour les boutons, glisser pour changer l'heure
+  Météo : Open-Meteo.com (CC BY 4.0), relue toutes les 15 min. Sans internet, le décor marche quand même.
+  Police de l'horloge : @fontsource, licence SIL Open Font License
+-->
+<title>Vosges</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="Fond animé des Vosges : soleil, lune et météo en direct de Colmar.">
+<meta name="theme-color" content="#070b16">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+  html, body { margin: 0; height: 100%; background: #070b16; overflow: hidden; cursor: none; }
+  canvas { display: block; position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; }
+  body.awake { cursor: default; }
+  #bar {
+    position: fixed; left: 50%; bottom: max(16px, env(safe-area-inset-bottom)); transform: translate(-50%, 16px);
+    box-sizing: border-box; width: min(calc(100vw - 24px), 560px); padding: 10px; border-radius: 22px;
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px;
+    background: rgba(12, 18, 36, .62); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    font-family: Horloge, system-ui, sans-serif; opacity: 0; visibility: hidden; transition: opacity .25s, transform .25s, visibility .25s;
+  }
+  .awake #bar { opacity: 1; visibility: visible; transform: translate(-50%, 0); }
+  #bar button {
+    min-height: 46px; padding: 4px; border: 0; border-radius: 14px; color: #fff; background: rgba(255, 255, 255, .13);
+    font: inherit; font-size: 13px; line-height: 1.15; cursor: pointer; -webkit-tap-highlight-color: transparent;
+  }
+  #bar button:active, #bar button.on { background: rgba(255, 255, 255, .34); }
+  #bar button:focus-visible, #bar a:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+  #bar p { grid-column: 1 / -1; margin: 2px 4px 0; font-size: 12px; color: rgba(255, 255, 255, .8); text-align: center; }
+  #bar a { color: inherit; }
+  @media (prefers-reduced-motion: reduce) { #bar { transition: none; } }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="bar">
+  <button data-k="e">Événement</button><button data-k="w" id="meteo">Météo réelle</button>
+  <button data-k="s">Neige</button><button data-k="t">24 h en 90 s</button>
+  <button data-k="n">Maintenant</button><button data-k="c">Horloge</button>
+  <button data-k="p">Mode éco</button><button data-k="f">Plein écran</button>
+  <p>Glisse sur le ciel pour changer l'heure. Météo : <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo.com</a></p>
+</div>
+<script>
+const FPS = 30;                    // moments calmes (le brouillard est trop lent pour voir la différence avec 60)
+const EVENT_FPS = 60;              // pendant un événement ou la neige
+const ECO_FPS = [15, 24];          // mode éco (touche P) : calme, événement
+let eco = false;
+const EVERY = [35, 80];            // seconds of calm between two events, min and max
+const LAT = 48.08, LON = 7.36;     // Colmar : position réelle du soleil et de la lune
+const RIDGES = 5;
+
+const cv = document.getElementById('c'), ctx = cv.getContext('2d', { alpha: false });
+let W, H, S, sky, ridges, mist, grain, stars, colours, shoot = null, nextShoot = 15;
+
+const rgb = (c, a = 1) => `rgba(${c.map(Math.round).join(',')},${a})`;
+const mix = (a, b, t) => Array.isArray(a) ? a.map((v, i) => v + (b[i] - v) * t) : a + (b - a) * t;
+const mixMood = (a, b, t) => a.map((v, i) => mix(v, b[i], t));
+const canvas = (w, h) => Object.assign(document.createElement('canvas'), { width: Math.ceil(w), height: Math.ceil(h) });
+function random(seed) { return () => (seed = (seed * 16807) % 2147483647) / 2147483647; }
+
+// ---------- Astronomie : positions réelles du soleil et de la lune ----------
+const RAD = Math.PI / 180, { sin, cos, tan, asin, acos, atan2 } = Math;
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const smooth = (a, b, v) => { const t = clamp((v - a) / (b - a)); return t * t * (3 - 2 * t); };
+let shift = 0, lapse = null, stop = -1;          // décalage de l'heure (touches M et T)
+const now = () => new Date(Date.now() + shift);
+
+function horizontal(ra, dec, d) {                // équatorial -> hauteur, azimut (depuis le nord), en degrés
+  const h = RAD * (280.4606 + 360.98564737 * d + LON) - ra, p = RAD * LAT;
+  const alt = asin(sin(p) * sin(dec) + cos(p) * cos(dec) * cos(h));
+  const az = atan2(sin(h), cos(h) * sin(p) - tan(dec) * cos(p)) / RAD + 180;
+  return { alt: alt / RAD, az, para: atan2(sin(h), tan(p) * cos(dec) - sin(dec) * cos(h)) };
+}
+const refraction = a => a > -1.5 ? 1.02 / tan(RAD * (a + 10.3 / (a + 5.11))) / 60 : 0;
+
+function astro(date) {
+  const d = date / 864e5 - 10957.5, e = RAD * 23.4393;
+  const eq = (l, b) => ({ ra: atan2(sin(l) * cos(e) - tan(b) * sin(e), cos(l)), dec: asin(sin(b) * cos(e) + cos(b) * sin(e) * sin(l)) });
+  // soleil
+  const M = RAD * (357.5291 + .98560028 * d);
+  const ls = M + RAD * (1.9148 * sin(M) + .02 * sin(2 * M) + 282.9372 + 4.71e-5 * d), s = eq(ls, 0), sun = horizontal(s.ra, s.dec, d);
+  sun.alt += refraction(sun.alt);
+  // lune, avec ses principales perturbations
+  const m = RAD * (134.963 + 13.064993 * d), F = RAD * (93.272 + 13.22935 * d), D = RAD * (297.85 + 12.190749 * d);
+  const lm = RAD * (218.316 + 13.176396 * d + 6.289 * sin(m) + 1.274 * sin(2 * D - m) + .658 * sin(2 * D)
+    + .214 * sin(2 * m) - .186 * sin(M) - .114 * sin(2 * F));
+  const bm = RAD * (5.128 * sin(F) + .281 * sin(m + F) + .278 * sin(m - F) + .173 * sin(2 * D - F));
+  const dist = 385001 - 20905 * cos(m) - 3699 * cos(2 * D - m) - 2956 * cos(2 * D);
+  const o = eq(lm, bm), moon = horizontal(o.ra, o.dec, d);
+  moon.alt -= asin(6378 / dist) / RAD * cos(moon.alt * RAD);       // parallaxe
+  moon.alt += refraction(moon.alt);
+  const phi = acos(sin(s.dec) * sin(o.dec) + cos(s.dec) * cos(o.dec) * cos(s.ra - o.ra));
+  moon.lit = (1 + cos(atan2(149598e3 * sin(phi), dist - 149598e3 * cos(phi)))) / 2;
+  moon.limb = atan2(cos(s.dec) * sin(s.ra - o.ra), sin(s.dec) * cos(o.dec) - cos(s.dec) * sin(o.dec) * cos(s.ra - o.ra)) - moon.para;
+  return { sun, moon };
+}
+// Panorama tourné vers le sud : est à gauche, sud au centre, ouest à droite
+const skyX = az => W * (az - 50) / 260;
+const skyY = alt => H * (.62 - (alt > 0 ? .5856 * (1 - Math.exp(-alt / 28)) : alt * .0209));
+
+// haut du ciel, milieu, horizon, crête lointaine, crête proche, brume, étoiles (0-1), obscurité (0-1)
+const NIGHT = [[3,5,13],[8,13,28],[19,27,47],[17,24,41],[3,5,10],[40,52,78],1,1];
+const MOONLIT = [[10,17,36],[25,39,72],[58,79,118],[49,67,101],[7,12,21],[124,149,194],.6,1];
+const SKIES = [                                   // selon la hauteur du soleil : [degrés, matin, soir]
+  [-12, [[8,14,34],[22,35,70],[56,71,106],[40,54,86],[6,9,19],[86,105,150],.75,1]],
+  [-6, [[20,34,78],[66,80,130],[182,142,148],[80,84,122],[10,14,28],[142,146,182],.25,.65],
+       [[20,28,72],[78,66,118],[204,122,108],[84,70,112],[10,12,27],[168,132,160],.25,.65]],
+  [-1, [[48,64,112],[150,126,154],[250,186,150],[146,128,154],[20,23,39],[255,212,190],.03,.2],
+       [[34,40,88],[134,82,118],[246,146,96],[118,84,118],[15,15,31],[250,180,150],.03,.2]],
+  [5, [[84,122,172],[176,186,200],[250,216,176],[150,158,176],[25,37,47],[250,228,204],0,0],
+      [[76,104,158],[186,168,174],[252,200,144],[148,138,158],[27,32,43],[252,214,180],0,0]],
+  [15, [[84,136,184],[146,186,212],[224,230,226],[146,172,190],[26,50,56],[240,244,244],0,0]],
+  [45, [[46,114,186],[110,172,220],[204,228,240],[126,164,190],[26,66,58],[236,246,252],0,0]]
+];
+let sun, moon, moonlight;
+
+function currentMood() { easeMeteo(); return withMeteo(skyMood()); }
+function skyMood() {
+  const n = now(); ({ sun, moon } = astro(n));
+  moonlight = smooth(-1, 25, moon.alt) * Math.pow(moon.lit, 1.4) * (.3 + .7 * clear());
+  const side = sun.az < 180 ? 1 : 2, at = i => SKIES[i][side] || SKIES[i][1], a = sun.alt;
+  const night = mixMood(NIGHT, MOONLIT, moonlight);
+  if (a <= -18) return night;
+  if (a < -12) return mixMood(night, mixMood(at(0), night, .4 * moonlight), (a + 18) / 6);
+  if (a >= 45) return at(5);
+  let i = 0; while (a >= SKIES[i + 1][0]) i++;
+  const from = i ? at(i) : mixMood(at(0), night, .4 * moonlight);
+  return mixMood(from, at(i + 1), (a - SKIES[i][0]) / (SKIES[i + 1][0] - SKIES[i][0]));
+}
+
+function paintBodies(s) {
+  const glow = (x, y, r, c, a) => {
+    const g = s.createRadialGradient(x, y, 0, x, y, r);
+    for (const q of [0, .12, .25, .45, .7, 1]) g.addColorStop(q, rgb(c, a * Math.pow(1 - q, 2.6)));
+    s.fillStyle = g; s.fillRect(x - r, y - r, 2 * r, 2 * r);
+  };
+  const veil = clear();
+  // lueur du crépuscule, à l'endroit de l'horizon où se trouve le soleil
+  const sx = skyX(sun.az), sy = skyY(sun.alt), tw = smooth(-16, -2, sun.alt) * (1 - smooth(2, 14, sun.alt));
+  if (tw > 0) glow(clamp(sx, -W * .1, W * 1.1), H * .62, W * .5, mix(colours[2], [255, 214, 160], .5), .75 * tw * (.25 + .75 * veil));
+  // soleil : orange à l'horizon, blanc en hauteur
+  if (sun.alt > -4) {
+    const up = smooth(0, 22, sun.alt), r = S * .03, warm = mix([255, 150, 74], [255, 250, 232], up);
+    glow(sx, sy, S * .62, warm, (.5 + .12 * up) * (.3 + .7 * veil)); glow(sx, sy, S * .17, mix(warm, [255, 255, 255], .4), .8 * veil);
+    s.fillStyle = rgb(mix([255, 196, 118], [255, 255, 250], up), veil); s.beginPath(); s.arc(sx, sy, r, 0, 7); s.fill();
+  }
+  // lune : vraie phase, vraie inclinaison
+  if (moon.alt > -4) {
+    const x = skyX(moon.az), y = skyY(moon.alt), r = S * .033, dark = colours[7], low = 1 - smooth(0, 14, moon.alt);
+    const c = mix([238, 240, 235], [250, 196, 132], low);
+    if (dark > 0) {
+      glow(x, y, r * 11, mix([176, 200, 255], c, low), .55 * dark * moon.lit * (.25 + .75 * veil));
+      s.fillStyle = rgb([150, 168, 205], .16 * dark * (1 - moon.lit));            // lumière cendrée
+      s.beginPath(); s.arc(x, y, r, 0, 7); s.fill();
+    }
+    s.save(); s.translate(x, y); s.rotate(atan2(-cos(moon.limb), -sin(moon.limb)));
+    s.globalAlpha = (.5 + .5 * dark) * veil;
+    s.beginPath(); s.arc(0, 0, r, -Math.PI / 2, Math.PI / 2);
+    s.ellipse(0, 0, r * Math.abs(1 - 2 * moon.lit), r, 0, Math.PI / 2, -Math.PI / 2, moon.lit < .5);
+    s.fillStyle = rgb(c); s.fill(); s.clip();
+    s.rotate(-atan2(-cos(moon.limb), -sin(moon.limb)) - moon.para);
+    s.fillStyle = rgb(mix(c, [120, 134, 165], .42), .5);
+    for (const [u, v, q] of [[-.35,-.25,.26],[.2,-.4,.17],[.25,.2,.3],[-.25,.4,.16]]) {
+      s.beginPath(); s.arc(u * r, v * r, q * r, 0, 7); s.fill();
+    }
+    s.restore();
+  }
+}
+
+// ---------- Météo réelle de Colmar (Open-Meteo.com, données sous licence CC BY 4.0) ----------
+const METEO = `https://api.open-meteo.com/v1/forecast?latitude=${LAT}&longitude=${LON}&timezone=auto&current=`
+  + 'temperature_2m,weather_code,cloud_cover,cloud_cover_low,rain,showers,snowfall,snow_depth,visibility,wind_speed_10m,wind_direction_10m';
+const SLOTS = 26;                                // nombre de nuages par ciel couvert
+let real = null, wx = null, wxTime = 0, demo = 0; // wx : météo affichée, qui glisse doucement vers la météo réelle
+let clouds = [], fogStrip, drift = 0, fall = 0, slant = 0, bolt = null, nextBolt = 5;
+const wet = () => wx && (wx.rain > .05 || wx.storm > .5);
+
+const sky0 = { cloud: 0, rain: 0, snow: 0, fog: 0, storm: 0, depth: 0, wind: -8, temp: null };
+const DEMOS = [null,                             // touche W
+  { ...sky0, cloud: .45, temp: 12, wind: -18 }, { ...sky0, cloud: 1, temp: 8, wind: -14 },
+  { ...sky0, cloud: .95, rain: 3, temp: 9, wind: -26 }, { ...sky0, cloud: .9, snow: 1.6, depth: .05, temp: -2 },
+  { ...sky0, cloud: .7, fog: 1, temp: 3, wind: -3 }, { ...sky0, cloud: 1, rain: 7, storm: 1, temp: 18, wind: -34 }];
+
+function readMeteo(c) {
+  const code = c.weather_code, is = (...r) => r.some(([a, b]) => code >= a && code <= b);
+  return {
+    cloud: clamp(.7 * c.cloud_cover / 100 + .3 * (c.cloud_cover_low ?? c.cloud_cover) / 100),
+    rain: Math.max((c.rain + c.showers) * 4, is([51, 67], [80, 82], [95, 99]) ? .4 : 0),     // mm/h
+    snow: Math.max(c.snowfall * 4, is([71, 77], [85, 86]) ? .3 : 0),                          // cm/h
+    fog: code === 45 || code === 48 ? 1 : .6 * (1 - smooth(1000, 6000, c.visibility ?? 1e5)),
+    storm: code >= 95 ? 1 : 0, depth: c.snow_depth || 0, temp: c.temperature_2m,
+    // vue vers le sud : un vent d'ouest pousse vers la gauche de l'écran
+    wind: c.wind_speed_10m * sin(c.wind_direction_10m * RAD)
+  };
+}
+async function fetchMeteo() {
+  let wait = 15 * 6e4;
+  try {
+    const r = await fetch(METEO, { signal: AbortSignal.timeout(15000), cache: 'no-store' });
+    if (!r.ok) throw r.status;
+    const first = !real;
+    real = readMeteo((await r.json()).current); wxTime = Date.now();
+    if (first && !demo) { wx = { ...real }; cover = clamp(wx.depth * 25); snow = null; paint(true); }
+  } catch { wait = 6e4; }                        // hors ligne : nouvel essai dans une minute
+  setTimeout(fetchMeteo, wait);
+}
+function easeMeteo() {                           // appelée à chaque rafraîchissement du décor
+  if (real && Date.now() - wxTime > 2 * 36e5) real = null;
+  const goal = DEMOS[demo] || real;
+  if (!goal) { wx = null; return; }
+  if (!wx) wx = { ...goal };
+  for (const k in goal) wx[k] = goal[k] === null || wx[k] === null ? goal[k] : mix(wx[k], goal[k], lapse ? .08 : .35);
+}
+
+// Le ciel couvert ternit et assombrit les couleurs, et voile les astres
+const grey = () => wx ? Math.max(smooth(.35, 1, wx.cloud), wx.fog * .9) : 0;
+const clear = () => 1 - (wx ? Math.max(smooth(.6, 1, wx.cloud), wx.fog * .95) : 0);
+function withMeteo(m) {
+  if (!wx) return m;
+  const o = grey(), heavy = clamp(wx.rain / 6 + wx.storm * .5), dim = 1 - .16 * o - .3 * heavy * o;
+  return m.map((c, i) => {
+    if (i === 6) return c * (1 - smooth(.25, .95, Math.max(wx.cloud, wx.fog)));
+    if (i === 7) return c;
+    const l = c[0] * .3 + c[1] * .59 + c[2] * .11, k = i < 3 || i === 5 ? .74 : .4;
+    return mix(c, [l * .96, l * 1.0, l * 1.07], k * o).map(v => Math.min(255, v * dim));
+  });
+}
+
+function buildClouds() {
+  const R = random(913);
+  clouds = Array.from({ length: 5 }, () => {
+    const mask = canvas(640, 240), x = mask.getContext('2d');
+    for (let j = 0; j < 46; j++) {
+      const u = R() * 2 - 1, r = (34 + R() * 52) * (1 - .5 * u * u), px = 320 + u * 225, py = 172 - r * .55 - R() * 62 * (1 - u * u);
+      const g = x.createRadialGradient(px, py, 0, px, py, r);
+      g.addColorStop(0, 'rgba(0,0,0,.6)'); g.addColorStop(.55, 'rgba(0,0,0,.42)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+      x.fillStyle = g; x.fillRect(px - r, py - r, 2 * r, 2 * r);
+    }
+    x.globalCompositeOperation = 'destination-out';  // base plate et floue
+    const b = x.createLinearGradient(0, 140, 0, 205);
+    b.addColorStop(0, 'rgba(0,0,0,0)'); b.addColorStop(1, '#000'); x.fillStyle = b; x.fillRect(0, 140, 640, 100);
+    return { mask, cv: canvas(640, 240) };
+  });
+}
+function paintClouds() {
+  const [, mid, low, , , fog] = colours, dark = colours[7], heavy = wx ? clamp(wx.rain / 6 + wx.storm * .4 + .25 * grey()) : 0;
+  const top = mix(mix(fog, low, .35), [255, 255, 255], .5 * (1 - dark) * (1 - heavy * .7)), base = mix(mix(mid, fog, .4), [26, 32, 50], .16 + .34 * heavy);
+  for (const c of clouds) {
+    const x = c.cv.getContext('2d'), g = x.createLinearGradient(0, 30, 0, 195);
+    g.addColorStop(0, rgb(mix(top, base, dark * .55))); g.addColorStop(1, rgb(base));
+    x.globalCompositeOperation = 'copy'; x.drawImage(c.mask, 0, 0);
+    x.globalCompositeOperation = 'source-in'; x.fillStyle = g; x.fillRect(0, 0, 640, 240);
+  }
+  if (!wx || wx.fog < .03) { fogStrip = null; return; }
+  const fh = Math.ceil(H * .62); if (!fogStrip || fogStrip.width !== W || fogStrip.height !== fh) fogStrip = canvas(W, fh);
+  const f = fogStrip.getContext('2d'), g = f.createLinearGradient(0, 0, 0, fh), c = mix(fog, low, .4);
+  g.addColorStop(0, rgb(c, 0)); g.addColorStop(.39, rgb(c, .8)); g.addColorStop(1, rgb(c, .62));
+  f.globalCompositeOperation = 'copy'; f.fillStyle = g; f.fillRect(0, 0, W, fh);
+}
+
+function drawClouds() {
+  if (!wx || wx.cloud < .04) return;
+  for (let i = 0; i < SLOTS; i++) {
+    const a = clamp(wx.cloud * SLOTS - i); if (!a) break;
+    const h = (i * .5698 + .08 + hash(i, 5) * .12) % 1, y = H * (-.05 + h * .43), s = 1.15 - h * .75, w = S * .9 * s, ch = w * .375 * (.8 + hash(i, 6) * .35);
+    const span = W + w, x = ((((i * .7549 + hash(i, 7) * .12) * span + drift * s) % span) + span) % span - w;
+    ctx.globalAlpha = a * (.93 - .25 * colours[7]);
+    ctx.drawImage(clouds[i % 5].cv, x, y, w, ch);
+  }
+  ctx.globalAlpha = 1;
+}
+function drawFog(alpha) {
+  if (!wx || !fogStrip) return;
+  ctx.globalAlpha = clamp(wx.fog * alpha); ctx.drawImage(fogStrip, 0, H - fogStrip.height); ctx.globalAlpha = 1;
+}
+function drawBolt(t) {                           // un éclair isolé, en fondu, jamais de clignotement
+  if (!wx || wx.storm < .5) return;
+  if (!bolt && t > nextBolt) bolt = { t, x: W * (.08 + Math.random() * .84), s: Math.random() * 99 };
+  if (!bolt) return;
+  const k = (t - bolt.t) / .7;
+  if (k >= 1) { bolt = null; nextBolt = t + 12 + Math.random() * 22; return; }
+  const a = Math.min(1, k * 8) * Math.pow(1 - k, 1.6), y0 = H * .16;
+  ctx.globalAlpha = 1; halo(bolt.x, y0 + H * .1, W * .34, [190, 205, 255], .5 * a);
+  const path = [[bolt.x, y0]], fork = [];
+  for (let i = 1; i <= 13; i++) path.push([path[i - 1][0] + (hash(i, bolt.s) - .5) * W * .032, y0 + H * .52 * i / 13]);
+  for (let i = 0, p = path[5]; i < 5; i++) { fork.push(p); p = [p[0] + (hash(i, bolt.s + 1) * .8 + .1) * W * .02, p[1] + H * .028]; }
+  ctx.globalAlpha = a;
+  line(path, 9 * S * SPRITE, 'rgba(170,190,255,.25)'); line(path, 2.6 * S * SPRITE, '#f4f6ff'); line(fork, 1.5 * S * SPRITE, '#dfe6ff');
+  ctx.globalAlpha = 1;
+}
+function moveAir(dt) {
+  const v = wx ? wx.wind : -8;                   // km/h, positif vers la droite
+  drift += dt * W * (v * .00042 + Math.sign(v || -1) * .0012);
+  const goal = clamp(v / 55, -.55, .55); slant += (goal - slant) * Math.min(1, dt * .5);
+  fall += dt;
+}
+let rainX = 0;
+function drawRain(dt) {
+  rainX += dt * slant;
+  if (!wx || wx.rain < .05) return;
+  const n = Math.min(460, 70 + wx.rain * 62), c = mix(colours[5], [255, 255, 255], .35);
+  for (const deep of [0, 1]) {
+    ctx.beginPath();
+    for (let i = deep; i < n; i += 2) {
+      const z = (deep ? .75 : .4) + hash(i, 11) * .3, v = .75 + z * .8, L = S * .036 * z;
+      const y = (hash(i, 12) + fall * v) % 1.08 * H, x = (((hash(i, 13) + rainX * v * H / W) % 1) + 1) % 1 * W;
+      ctx.moveTo(x, y); ctx.lineTo(x - L * slant, y - L);
+    }
+    ctx.globalAlpha = deep ? .42 : .24; ctx.strokeStyle = rgb(c); ctx.lineWidth = (deep ? 1.7 : 1.1) * S * SPRITE; ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// Versants éclairés du côté de l'astre, à l'ombre de l'autre
+function shade(x, r) {
+  const day = smooth(-1, 6, sun.alt), body = day > 0 ? sun : moon, _p = day > 0 ? day * (1 - .35 * smooth(25, 60, sun.alt)) : moonlight * .6;
+  const power = _p * Math.max(0, clear() - .12) / .88;
+  if (power < .02) return;
+  const lx = skyX(body.az), ly = H * (.18 + .5 * clamp(body.alt / 60)), warm = day > 0 ? mix([255, 176, 104], [255, 250, 232], smooth(2, 25, sun.alt)) : [170, 196, 255];
+  const g = x.createLinearGradient(0, 0, W, 0), N = 60;
+  for (let i = 0; i <= N; i++) {
+    const px = i / N * W, sl = (r.height(px + 6) - r.height(px - 6)) / 12 * 2.4, dx = lx - px;
+    const v = (sl * dx + ly) / Math.hypot(sl, 1) / Math.hypot(dx, ly) - ly / Math.hypot(dx, ly);
+    g.addColorStop(i / N, v > 0 ? rgb(warm, clamp(v * .62 * power, 0, .5)) : rgb([6, 12, 34], clamp(-v * .5 * power, 0, .42)));
+  }
+  x.fillStyle = g; x.fillRect(0, 0, W, r.cv.height);
+}
+
+// Touche M : lever, midi solaire, coucher, minuit, puis retour à l'heure réelle
+function jump() {
+  lapse = null; stop = stop === 3 ? -1 : stop + 1; shift = 0;
+  if (stop < 0) return;
+  const d = new Date(); d.setHours(0, 0, 0, 0);
+  const alt = Array.from({ length: 1440 }, (_, i) => astro(new Date(+d + i * 6e4)).sun.alt);
+  const up = alt.findIndex(a => a > 1.5), noon = alt.indexOf(Math.max(...alt)), down = alt.findLastIndex(a => a > 1.5);
+  shift = +d + [up, noon, down, 1435][stop] * 6e4 - Date.now();
+}
+
+// Everything expensive is painted here, once, then reused by every frame
+let queue = [];
+function paint(soft) {                          // soft : une crête par image, pour éviter les saccades
+  colours = currentMood(); painted = cover;
+  const [top, mid, low] = colours;
+
+  const s = sky.getContext('2d'), g = s.createLinearGradient(0, 0, 0, H * .72);
+  g.addColorStop(0, rgb(top)); g.addColorStop(.55, rgb(mid)); g.addColorStop(1, rgb(low));
+  s.fillStyle = g; s.fillRect(0, 0, W, H);
+  paintBodies(s);
+  s.fillStyle = s.createPattern(grain, 'repeat'); s.fillRect(0, 0, W, H);
+
+  paintClock();
+  queue = soft === true ? [0, 1, 2, 3, 4, 5, 6] : [];
+  if (!queue.length) for (let i = 0; i <= RIDGES + 1; i++) paintPart(i);
+}
+function paintPart(i) {
+  const [top, mid, low, far, near, fog] = colours;
+  if (i < RIDGES) {
+    const r = ridges[i], x = r.cv.getContext('2d'), c = mix(far, near, Math.pow(i / (RIDGES - 1), .8));
+    x.globalCompositeOperation = 'source-over';
+    x.clearRect(0, 0, r.cv.width, r.cv.height);
+    x.fillStyle = rgb(c); x.fill(r.path);
+    if (cover > .03) {                               // snow on the crest and the tree tops
+      x.fillStyle = rgb(mix(fog, [255, 255, 255], .4), cover * (.3 + i * .1)); x.fill(r.path);
+      x.globalCompositeOperation = 'source-atop';
+      for (let q = 1; q <= 3; q++) {
+        x.save(); x.translate(0, S * (.0016 + i * .0005) * q); x.fillStyle = rgb(c); x.globalAlpha = q === 3 ? 1 : .4;
+        x.fill(r.path); x.restore();
+      }
+    x.globalCompositeOperation = 'source-atop';
+    shade(x, r);
+    if (i < RIDGES - 1) {                            // brume au pied de la crête
+      const hz = x.createLinearGradient(0, r.amp * .6, 0, r.cv.height);
+      hz.addColorStop(0, rgb(fog, 0)); hz.addColorStop(1, rgb(mix(c, fog, .5), .6));
+      x.fillStyle = hz; x.fillRect(0, 0, W, r.cv.height);
+    }
+    }
+    return;
+  }
+
+  if (i > RIDGES) return paintClouds();
+  const m = mist.getContext('2d'), R = random(77);
+  m.clearRect(0, 0, mist.width, mist.height);
+  for (let i = 0; i < 26; i++) {
+    const r = 22 + R() * 30, px = 60 + R() * (mist.width - 120), py = mist.height / 2 + (R() - .5) * 14;
+    m.save(); m.translate(px, py); m.scale(2.1, .55);
+    const q = m.createRadialGradient(0, 0, 0, 0, 0, r);
+    q.addColorStop(0, rgb(fog, .16)); q.addColorStop(1, rgb(fog, 0));
+    m.fillStyle = q; m.fillRect(-r, -r, 2 * r, 2 * r); m.restore();
+  }
+}
+
+function build() {
+  // net sur les écrans denses, sans dépasser 2,4 millions de pixels
+  const q = Math.max(1, Math.min(devicePixelRatio || 1, Math.sqrt(2.4e6 / (innerWidth * innerHeight))));
+  W = cv.width = Math.round(innerWidth * q); H = cv.height = Math.round(innerHeight * q);
+  S = Math.min(H, W * .8);
+  sky = canvas(W, H);
+  mist = canvas(512, 90);
+  grain = canvas(128, 128);
+  if (!clouds.length) buildClouds();
+  const gx = grain.getContext('2d'), im = gx.createImageData(128, 128), R = random(4242);
+  for (let i = 0; i < im.data.length; i += 4) {
+    im.data[i] = im.data[i+1] = im.data[i+2] = R() < .5 ? 0 : 255; im.data[i+3] = R() * 7;
+  }
+  gx.putImageData(im, 0, 0);
+
+  stars = Array.from({ length: 170 }, () => ({
+    x: R() * W, y: Math.pow(R(), 1.4) * H * .55, r: (R() < .12 ? 1.5 : .8) * S / 1080, p: R() * 6.3, v: .3 + R() * .8 }));
+
+  flakes = Array.from({ length: 230 }, () => ({ x: R(), y: R(), z: .3 + Math.pow(R(), 2) * .9, p: R() * 6.3 }));
+
+  ridges = Array.from({ length: RIDGES }, (_, i) => {
+    const front = i === RIDGES - 1;
+    const y = H * (front ? .885 : .52 + i * .095), amp = S * (front ? .045 : .075 + i * .008), a = R() * 6, b = R() * 6, d = R() * 6;
+    const f = (1.1 + i * .22) * 2 * Math.PI / W;
+    const height = x => amp * (1 + .62 * Math.sin(x * f + a) + .27 * Math.sin(x * f * 2.3 + b) + .08 * Math.sin(x * f * 6.1 + d));
+    const path = new Path2D(), pad = S * .06, bottom = H - y + pad;
+    path.moveTo(0, bottom);
+    for (let x = 0; x <= W + 4; x += 4) path.lineTo(x, height(x) + pad);
+    path.lineTo(W + 4, bottom); path.closePath();
+    if (i >= RIDGES - 2) {                           // fir trees on the two closest ridges
+      const size = S * (i === RIDGES - 1 ? .042 : .017);
+      for (let x = 0; x < W; x += size * (.16 + R() * .42)) {
+        const t = size * (.45 + R() * .75), base = height(x) + pad + size * .25, w = t * .17;
+        path.moveTo(x, base - t);
+        for (let k = 1; k <= 4; k++) {
+          path.lineTo(x + w * k / 4, base - t + t * k / 4);
+          path.lineTo(x + w * k / 7, base - t + t * k / 4);
+        }
+        for (let k = 4; k >= 1; k--) {
+          path.lineTo(x - w * k / 7, base - t + t * k / 4);
+          path.lineTo(x - w * k / 4, base - t + t * k / 4);
+        }
+        path.closePath();
+      }
+    }
+    return { cv: canvas(W, bottom), path, height, pad, y: y - pad, amp: amp + pad };
+  });
+  paint();
+}
+
+let lastFrame = 0;
+function frame(t) {
+  const dt = clamp(t - lastFrame, 0, .2); lastFrame = t;
+  moveAir(dt); direct(t);
+  ctx.globalAlpha = 1;
+  ctx.drawImage(sky, 0, 0);
+
+  const starlight = colours[6];
+  if (starlight > .02) {
+    ctx.fillStyle = '#eef3ff';
+    const mx = skyX(moon.az), my = skyY(moon.alt), mr = S * .037;
+    for (const s of stars) {
+      if (Math.abs(s.x - mx) < mr && Math.abs(s.y - my) < mr) continue;   // cachées par la lune
+      ctx.globalAlpha = starlight * (.5 + .4 * Math.sin(t * s.v + s.p)) * clamp(1.15 - s.y / (H * .62));
+      ctx.fillRect(s.x, s.y, s.r * 2, s.r * 2);
+    }
+    if (!shoot && t > nextShoot && starlight > .5)
+      shoot = { t, x: W * (.15 + Math.random() * .6), y: H * (.06 + Math.random() * .2) };
+    if (shoot) {
+      const k = (t - shoot.t) / 1.1;
+      if (k >= 1) { shoot = null; nextShoot = t + 40 + Math.random() * 80; }
+      else {
+        const x = shoot.x + k * W * .16, y = shoot.y + k * H * .1, L = W * .045;
+        const g = ctx.createLinearGradient(x, y, x - L, y - L * .35);
+        g.addColorStop(0, 'rgba(255,255,255,.9)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+        ctx.globalAlpha = Math.sin(k * Math.PI); ctx.strokeStyle = g; ctx.lineWidth = S / 700;
+        ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x - L, y - L * .35); ctx.stroke();
+      }
+    }
+  }
+
+  drawClouds(); drawBolt(t);
+  drawClock();
+  layer(t, -1);
+  ridges.forEach((r, i) => {
+    ctx.globalAlpha = 1;
+    ctx.drawImage(r.cv, 0, Math.round(r.y));
+    layer(t, i);
+    if (i === RIDGES - 1) return;
+    drawFog(.42 + i * .1);
+    const w = W * 1.15, h = H * .2, span = W + w;
+    for (let k = 0; k < 2; k++) {
+      const x = ((t * W * (.0035 + i * .0016) + k * span / 2 + i * W * .37) % span) - w;
+      ctx.globalAlpha = .62 + .2 * Math.sin(t * .05 + i * 2 + k);
+      ctx.drawImage(mist, x, r.y + r.amp * 1.05 + Math.sin(t * .04 + i) * H * .008, w, h);
+    }
+  });
+  drawFog(.35);
+  drawRain(dt); snowfall(t);
+}
+
+const NOMS = ['Météo réelle', 'Éclaircies', 'Couvert', 'Pluie', 'Neige', 'Brouillard', 'Orage'];
+const bar = document.getElementById('bar'), button = k => bar.querySelector(`[data-k="${k}"]`);
+function fullscreen() {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen?.({ navigationUI: 'hide' }).catch(() => {});
+}
+function act(k) {
+  const t = performance.now() / 1000;
+  if (k === 'c') showClock = !showClock;
+  if (k === 'm') { jump(); paint(); }
+  if (k === 'n') { lapse = null; stop = -1; shift = 0; paint(); }
+  if (k === 'w') { demo = (demo + 1) % DEMOS.length; wx = null; easeMeteo(); cover = wx ? clamp(wx.depth * 25) : 0; paint(); }
+  if (k === 't') { stop = -1; shift = 0; lapse = lapse ? null : performance.now(); paint(); }
+  if (k === 'e') { const n = Object.keys(EVENTS); start(n[cycle++ % n.length], t); }
+  if (k === 's') { if (snow) { snow = null; nextSnow = t + 600; } else snow = { t: t - 10, dur: 240 }; }
+  if (k === 'p') eco = !eco;
+  if (k === 'f') fullscreen();
+  button('w').textContent = NOMS[demo];
+  button('p').classList.toggle('on', eco); button('s').classList.toggle('on', !!snow); button('t').classList.toggle('on', !!lapse);
+}
+addEventListener('keydown', e => { if (!e.ctrlKey && !e.metaKey && !e.altKey) act(e.key.toLowerCase()); });
+
+// Barre de commandes : apparaît au toucher ou au mouvement de la souris, puis s'efface
+let barTimer, drag = null;
+function awake(on = true) {
+  clearTimeout(barTimer); document.body.classList.toggle('awake', on);
+  if (on) barTimer = setTimeout(awake, 5000, false);
+}
+bar.addEventListener('click', e => { const b = e.target.closest('button'); if (b) { act(b.dataset.k); b.blur(); } awake(); });
+bar.addEventListener('focusin', () => awake());
+addEventListener('pointermove', e => {
+  if (e.pointerType === 'mouse') { if (e.movementX || e.movementY) awake(); return; }
+  if (!drag || drag.id !== e.pointerId) return;
+  const dx = e.clientX - drag.x;
+  if (!drag.on && Math.abs(dx) < 12) return;
+  drag.on = true; lapse = null; stop = -1;
+  shift = drag.shift + dx / innerWidth * 260 / 15 * 36e5;      // le soleil suit le doigt : 15° par heure
+  if (!queue.length) paint(true);
+});
+cv.addEventListener('pointerdown', e => { if (e.pointerType !== 'mouse' && !drag) drag = { id: e.pointerId, x: e.clientX, shift, on: false }; });
+addEventListener('pointerup', e => {
+  if (!drag || drag.id !== e.pointerId) return;
+  if (!drag.on) awake(!document.body.classList.contains('awake'));
+  drag = null;
+});
+addEventListener('pointercancel', () => { drag = null; });
+let lastPointer = 'mouse';
+addEventListener('pointerdown', e => { lastPointer = e.pointerType; }, true);
+cv.addEventListener('dblclick', () => { if (lastPointer === 'mouse') fullscreen(); });
+
+// En plein écran, l'écran du téléphone reste allumé
+let lock = null;
+async function keepOn() {
+  const want = !document.hidden && (document.fullscreenElement || matchMedia('(display-mode: fullscreen)').matches);
+  try {
+    if (want && (!lock || lock.released)) lock = await navigator.wakeLock?.request('screen');
+    else if (!want && lock) { await lock.release(); lock = null; }
+  } catch { lock = null; }
+}
+addEventListener('fullscreenchange', keepOn); document.addEventListener('visibilitychange', keepOn); keepOn();
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+
+let resizing;
+addEventListener('resize', () => { clearTimeout(resizing); resizing = setTimeout(build, 200); });
+
+// ---------- Events ----------
+const SPRITE = 1 / 1080;           // sizes below are given for a 1080p screen
+let ev = null, nextEvent = 10, bag = [], cycle = 0;
+let snow = null, nextSnow = 70, cover = 0, painted = 0, lastT = 0;
+let flakes = [];
+
+const hash = (i, n) => { const v = Math.sin(i * 12.9898 + n * 78.233) * 43758.5453; return v - Math.floor(v); };
+const ease = k => Math.min(1, k * 12, (1 - k) * 12);   // fade in and out at both ends
+function line(points, width, style) {
+  ctx.strokeStyle = style; ctx.lineWidth = width; ctx.lineCap = ctx.lineJoin = 'round';
+  ctx.beginPath(); points.forEach((p, i) => i ? ctx.lineTo(...p) : ctx.moveTo(...p)); ctx.stroke();
+}
+function oval(x, y, rx, ry, style, rot = 0) {
+  ctx.fillStyle = style; ctx.beginPath(); ctx.ellipse(x, y, rx, ry, rot, 0, 7); ctx.fill();
+}
+function halo(x, y, r, c, a) {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, rgb(c, a)); g.addColorStop(1, rgb(c, 0));
+  ctx.fillStyle = g; ctx.fillRect(x - r, y - r, 2 * r, 2 * r);
+}
+// Run fn with the origin at x,y, scaled for the screen and mirrored when dir is -1
+function at(x, y, scale, dir, fn, rot = 0) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(scale * S * SPRITE * dir, scale * S * SPRITE); ctx.rotate(rot);
+  fn(); ctx.restore();
+}
+
+// Deer facing right, about 60 units long, feet at y = 34
+function deer(phase, coat, stride, antlers = true) {
+  [[-20, 0], [-15, Math.PI], [15, Math.PI * .8], [20, Math.PI * 1.8]].forEach(([x, o]) => {
+    const a = Math.sin(phase + o) * stride, b = Math.max(0, Math.cos(phase + o)) * stride;
+    const kx = x + Math.sin(a) * 17, ky = 4 + Math.cos(a) * 15;
+    line([[x, 3], [kx, ky], [kx + Math.sin(a - b) * 15, ky + Math.cos(a - b) * 15]], 3, coat);
+  });
+  oval(0, 0, 26, 9.5, coat); oval(17, -2, 10, 10, coat);
+  line([[-25, -4], [-30, -8]], 4, coat);
+  line([[20, -5], [31, -24]], 9, coat);
+  oval(36, -27, 9.5, 4.6, coat, .35); oval(28, -31, 5, 2, coat, -2.6);
+  if (antlers) for (const s of [0, 4]) {
+    line([[30 + s, -31], [25 + s, -42], [29 + s, -53]], 1.8, coat);
+    line([[25 + s, -42], [17 + s, -48]], 1.6, coat);
+    line([[26 + s, -45], [33 + s, -47]], 1.6, coat);
+  }
+}
+
+const EVENTS = {
+  santa: {
+    dur: 26, when: () => now().getMonth() === 11,
+    draw(t, k, e) {
+      const px = q => e.dir > 0 ? -W * .3 + q * W * 1.4 : W * 1.3 - q * W * 1.4;
+      const py = q => H * (.3 - .175 * Math.sin(q * Math.PI)) + Math.sin(q * 40) * H * .004;
+      // gold dust left behind the sleigh
+      for (let i = 0; i < 70; i++) {
+        const q = k - .012 - i * .0032;
+        if (q < 0) break;
+        const j = Math.sin(i * 91.7 + Math.floor(q * 900)) * 1;
+        ctx.globalAlpha = (1 - i / 70) * (.45 + .45 * Math.sin(t * 9 + i * 2.4));
+        ctx.fillStyle = i % 3 ? '#ffd98a' : '#fff6dc';
+        const s = (1 + (i * 7 % 3)) * S * SPRITE;
+        ctx.fillRect(px(q) - e.dir * H * .02, py(q) + (22 + j * 9 + i * .35) * S * SPRITE, s, s);
+      }
+      ctx.globalAlpha = 1;
+      const slope = -.17 * H * Math.PI * Math.cos(k * Math.PI) / (W * 1.4);
+      at(px(k), py(k), 1.25, e.dir, () => {
+        halo(60, 0, 210, [255, 205, 130], .2);
+        const coat = '#8d6242', dark = '#6f4a30';
+        line([[34, 2], [330, -10]], 1.4, '#d9b566');
+        for (let i = 3; i >= 0; i--) {
+          ctx.save(); ctx.translate(105 + i * 70, -6 - i * 2 + Math.sin(t * 7 + i) * 2);
+          deer(t * 8 + i * 1.3, i % 2 ? coat : dark, .75);
+          line([[13, -11], [11, 9]], 3, '#c8322f');
+          if (i === 3) { halo(46, -24, 20, [255, 60, 40], .8); oval(45, -24, 3, 3, '#ff5340'); }
+          ctx.restore();
+        }
+        // sleigh
+        line([[-46, 33], [34, 33], [46, 27], [48, 18]], 3, '#e2bb62');
+        line([[-28, 33], [-26, 20]], 2.4, '#e2bb62'); line([[20, 33], [18, 20]], 2.4, '#e2bb62');
+        ctx.fillStyle = '#b3262a'; ctx.beginPath();
+        ctx.moveTo(-52, -20); ctx.quadraticCurveTo(-46, 24, -22, 24); ctx.lineTo(24, 24);
+        ctx.quadraticCurveTo(44, 22, 42, -4); ctx.quadraticCurveTo(32, 6, 14, 4);
+        ctx.lineTo(-22, 4); ctx.quadraticCurveTo(-40, 0, -52, -20); ctx.fill();
+        line([[-51, -19], [-38, -1], [-22, 4], [14, 4], [32, 3], [42, -4]], 2.4, '#f0cd78');
+        // sack and presents
+        oval(-26, -10, 17, 18, '#7a5a3a'); line([[-30, -27], [-22, -27]], 4, '#e2bb62');
+        ctx.fillStyle = '#3f8f63'; ctx.fillRect(-18, -20, 12, 12);
+        line([[-12, -20], [-12, -8]], 2, '#f5e6b8');
+        // Santa
+        oval(8, -7, 12, 14, '#cf3034'); line([[12, -10], [27, -7]], 6, '#cf3034');
+        oval(28, -7, 3.2, 3.2, '#f4f1ea'); line([[-2, 2], [18, 2]], 3, '#2a1c1c');
+        oval(11, -26, 7, 7, '#f0c3a2'); oval(14, -21, 7, 7, '#f7f4ee');
+        ctx.fillStyle = '#cf3034'; ctx.beginPath(); ctx.moveTo(3, -30); ctx.quadraticCurveTo(8, -46, -8, -38);
+        ctx.quadraticCurveTo(6, -40, 18, -30); ctx.fill();
+        line([[3, -30], [18, -30]], 4, '#f7f4ee'); oval(-8, -37, 3.4, 3.4, '#f7f4ee');
+      }, slope);
+    }
+  },
+
+  plane: {
+    dur: 42, when: () => true,
+    draw(t, k, e) {
+      const x = e.dir > 0 ? -W * .05 + k * W * 1.5 : W * 1.05 - k * W * 1.5;
+      const y = H * (.12 + e.r * .16) - k * H * .05, dark = colours[7];
+      const L = Math.min(W * .34, k * W * 1.5), g = ctx.createLinearGradient(x, 0, x - e.dir * L, 0);
+      const a = .75 - dark * .6;
+      g.addColorStop(0, `rgba(255,255,255,${a})`); g.addColorStop(1, 'rgba(255,255,255,0)');
+      for (const o of [-3, 3])
+        line([[x - e.dir * 24 * S * SPRITE, y + o * S * SPRITE], [x - e.dir * L, y + o * S * SPRITE + L * .033 / 1.5]], 2.4 * S * SPRITE, g);
+      at(x, y, 1, e.dir, () => {
+        const c = rgb(mix([244, 247, 250], [92, 106, 138], dark));
+        line([[-19, 0], [17, 0]], 5, c);
+        ctx.fillStyle = c;
+        ctx.beginPath(); ctx.moveTo(5, 0); ctx.lineTo(-9, 15); ctx.lineTo(-13, 15); ctx.lineTo(-5, 0);
+        ctx.lineTo(-11, -9); ctx.lineTo(-8, -9); ctx.fill();
+        ctx.beginPath(); ctx.moveTo(-14, 0); ctx.lineTo(-24, -10); ctx.lineTo(-20, 0); ctx.fill();
+        if (dark > .05) {
+          for (let i = -3; i < 5; i++) oval(i * 3.4, -.4, .8, .8, 'rgba(255,226,160,.9)');
+          if (t % 1.3 < .14) { halo(-11, 14, 26, [255, 255, 255], 1); }
+          if ((t + .6) % 1.3 < .3) { halo(0, 3, 20, [255, 60, 50], 1); }
+        }
+      }, -.03);
+    }
+  },
+
+  birds: {
+    dur: 38, when: () => colours[7] < .5,
+    draw(t, k, e) {
+      const x = e.dir > 0 ? -W * .06 + k * W * 1.25 : W * 1.06 - k * W * 1.25;
+      const y = H * (.26 + e.r * .12) + Math.sin(k * 7) * H * .025;
+      at(x, y, 1, e.dir, () => {
+        const c = rgb(mix(colours[4], colours[3], .25));
+        for (let i = 0; i < 13; i++) {
+          const row = Math.ceil(i / 2), side = i % 2 ? 1 : -1;
+          const bx = -row * 25 + Math.sin(t * .7 + i) * 3, by = side * row * 11 + Math.cos(t * .6 + i * 2) * 3;
+          const f = Math.sin(t * 6 - row * .7) * 7;
+          line([[bx - 5, by - f], [bx - 1, by - f * .3 - 2], [bx + 2, by], [bx + 3, by - f * .3 - 2], [bx + 1, by - f - 1]], 2, c);
+          line([[bx - 4, by + 1], [bx + 7, by]], 2.2, c);
+        }
+      });
+    }
+  },
+
+  balloons: {
+    dur: 110, when: () => colours[7] < .5,
+    draw(t, k, e) {
+      [[0, 0, 1, '#d9553f', '#f4d9a4'], [-.13, .1, .66, '#2f7f8c', '#f1e6cf'], [.12, .13, .46, '#e0a03a', '#8d3f54']].forEach(([ox, oy, s, a, b], i) => {
+        const x = W * (e.dir > 0 ? -.2 + k * 1.4 : 1.2 - k * 1.4) + ox * W;
+        const y = H * (.36 + oy - .13 * Math.sin(k * Math.PI)) + Math.sin(t * .35 + i * 2) * H * .007;
+        at(x, y, s * 1.15, 1, () => {
+          const lit = Math.max(0, Math.sin(t * .5 + i * 2.1) - .75) * 4;
+          const shape = () => { ctx.beginPath(); ctx.moveTo(-8, 46); ctx.bezierCurveTo(-16, 28, -42, 14, -42, -10);
+            ctx.arc(0, -10, 42, Math.PI, 0); ctx.bezierCurveTo(42, 14, 16, 28, 8, 46); ctx.closePath(); };
+          shape(); ctx.fillStyle = a; ctx.fill();
+          ctx.save(); shape(); ctx.clip();
+          oval(0, -8, 30, 60, b); oval(0, -8, 17, 60, a); oval(0, -8, 6, 60, b);
+          const g = ctx.createLinearGradient(-42, 0, 42, 0);
+          g.addColorStop(0, 'rgba(10,14,40,.38)'); g.addColorStop(.7, 'rgba(255,255,255,.12)'); g.addColorStop(1, 'rgba(10,14,40,.08)');
+          ctx.fillStyle = g; ctx.fillRect(-45, -55, 90, 105);
+          if (lit > 0) halo(0, 40, 55, [255, 214, 120], .7 * lit);
+          ctx.restore();
+          line([[-7, 46], [-5, 60]], .9, '#4a3324'); line([[7, 46], [5, 60]], .9, '#4a3324');
+          ctx.fillStyle = '#6b4a30'; ctx.fillRect(-7, 60, 14, 10);
+        });
+      });
+    }
+  },
+
+  lanterns: {
+    dur: 75, layer: 1, when: () => colours[7] > .25,
+    draw(t, k, e) {
+      for (let i = 0; i < 22; i++) {
+        const q = k * 1.7 - hash(i, 1) * .7;
+        if (q <= 0 || q >= 1) continue;
+        const s = .45 + hash(i, 2) * .8;
+        const x = W * (.2 + e.r * .3 + hash(i, 3) * .34 + q * .12 * e.dir) + Math.sin(t * .4 + i * 3) * W * .006;
+        const y = H * (.8 - q * .72 * (.7 + s * .3));
+        ctx.globalAlpha = Math.min(1, q * 8, (1 - q) * 4);
+        at(x, y, s, 1, () => {
+          halo(0, 0, 46, [255, 160, 70], .4 + .08 * Math.sin(t * 5 + i));
+          ctx.fillStyle = '#ffb765'; ctx.beginPath(); ctx.moveTo(-6, 9); ctx.lineTo(-9, -6);
+          ctx.quadraticCurveTo(0, -14, 9, -6); ctx.lineTo(6, 9); ctx.fill();
+          oval(0, 5, 4.5, 4, '#fff0c4');
+        });
+      }
+    }
+  },
+
+  meteors: {
+    dur: 20, when: () => colours[7] > .6,
+    draw(t, k, e) {
+      for (let i = 0; i < 16; i++) {
+        const q = (k * 20 - i * 1.15 - (i * .618 % 1)) / .9;
+        if (q <= 0 || q >= 1) continue;
+        const x = W * (.05 + (i * .7548 % 1) * .8 + q * .15), y = H * (.02 + (i * .569 % 1) * .3 + q * .13), L = W * .055;
+        const g = ctx.createLinearGradient(x, y, x - L, y - L * .49);
+        g.addColorStop(0, 'rgba(255,255,255,.95)'); g.addColorStop(1, 'rgba(170,200,255,0)');
+        ctx.globalAlpha = Math.sin(q * Math.PI);
+        line([[x, y], [x - L, y - L * .49]], 1.8 * S * SPRITE, g);
+      }
+    }
+  },
+
+  stag: {
+    dur: 60, layer: RIDGES - 1, when: () => true,
+    draw(t, k, e) {
+      // walks, stops to look around, then walks on
+      const p = k < .42 ? k / .42 * .5 : k < .58 ? .5 : .5 + (k - .58) / .42 * .5, still = k >= .42 && k < .58;
+      const r = ridges[RIDGES - 1], c = rgb(mix(colours[4], [0, 0, 0], .25));
+      [[0, 1, true], [-.055, .78, false], [-.085, .5, false]].forEach(([o, s, antlers], i) => {
+        const q = p * 1.2 - .08, x = W * (e.dir > 0 ? q + o : 1 - q - o);
+        at(x, r.y + r.height(x) + r.pad - 27 * s * S * SPRITE, s, e.dir, () =>
+          deer(p * 330 / s + i, c, still ? .06 : .36, antlers));
+      });
+    }
+  },
+
+  fireworks: {
+    dur: 45, when: () => {
+      const d = now(), md = (d.getMonth() + 1) * 100 + d.getDate();
+      return colours[7] > .25 && [1231, 101, 713, 714].includes(md);
+    },
+    draw(t, k, e) {
+      const cols = [[255, 196, 96], [255, 104, 104], [130, 200, 255], [190, 150, 255], [150, 240, 180]];
+      ctx.globalCompositeOperation = 'lighter';
+      for (let i = 0; i < 30; i++) {
+        const u = k * 45 - i * 1.38 - (i * .618 % 1);
+        if (u <= 0 || u >= 3.6) continue;
+        const x = W * (.45 + (i * .7548 % 1) * .4), y = H * (.18 + (i * .569 % 1) * .2), c = cols[i % 5];
+        if (u < 1) {
+          ctx.globalAlpha = .8; const yy = H * .7 + (y - H * .7) * (1 - (1 - u) * (1 - u));
+          line([[x, yy], [x, yy + H * .02 * (1 - u)]], 2 * S * SPRITE, rgb(c)); continue;
+        }
+        const v = (u - 1) / 2.6, R = S * (.1 + (i * .37 % 1) * .06) * (1 - Math.exp(-3.4 * v));
+        ctx.globalAlpha = 1; if (v < .25) halo(x, y, S * .22, c, .35 * (1 - v * 4));
+        ctx.globalAlpha = Math.min(1, (1 - v) * 1.7);
+        for (let j = 0; j < 90; j++) {
+          const a = j * 2.39996, d = R * Math.sqrt((j + .5) / 90), drop = H * .06 * v * v;
+          const cx = Math.cos(a), cy = Math.sin(a), l = d * (.72 + .2 * v);
+          line([[x + cx * l, y + cy * l + drop * .8], [x + cx * d, y + cy * d + drop]], (1.7 + (j % 3) * .5) * S * SPRITE,
+            j % 5 ? rgb(c) : '#fff');
+        }
+      }
+      ctx.globalCompositeOperation = 'source-over';
+    }
+  }
+};
+
+function start(name, t) {
+  ev = { name, t, dir: Math.random() < .5 ? 1 : -1, r: Math.random() };
+}
+function possible(n) {                           // pas de montgolfière sous l'orage
+  if (!EVENTS[n].when()) return false;
+  if (!wx) return true;
+  if (['birds', 'balloons', 'lanterns', 'meteors'].includes(n) && (wet() || wx.fog > .5 || wx.snow > .5)) return false;
+  if (n === 'meteors') return wx.cloud < .55;
+  return n !== 'plane' || (wx.cloud < .85 && wx.fog < .5);
+}
+function direct(t) {
+  if (ev && t - ev.t > EVENTS[ev.name].dur) { ev = null; nextEvent = t + EVERY[0] + Math.random() * (EVERY[1] - EVERY[0]); }
+  if (!ev && t > nextEvent) {
+    const d = now();
+    if (d.getMonth() === 0 && d.getDate() === 1 && d.getHours() === 0 && d.getMinutes() < 5) return start('fireworks', t);
+    // every possible event plays once before any of them comes back
+    bag = bag.filter(possible);
+    if (!bag.length) bag = Object.keys(EVENTS).filter(possible).sort(() => Math.random() - .5);
+    start(bag.pop(), t);
+  }
+  const m = now().getMonth();
+  if (!wx && !snow && t > nextSnow && (m > 9 || m < 3)) snow = { t, dur: 240 };
+  if (snow && t - snow.t > snow.dur) { snow = null; nextSnow = t + 480 + Math.random() * 600; }
+  // snow settles on the ridges, then melts slowly
+  const dt = Math.min(1, Math.max(0, t - lastT)); lastT = t;
+  const settling = snow || (wx && wx.snow > .1 && wx.temp < 1.5), ground = wx ? clamp(wx.depth * 25) : 0;
+  cover = settling ? Math.min(1, cover + dt / 150) : cover > ground ? Math.max(ground, cover - dt / 600) : Math.min(ground, cover + dt / 20);
+  if (Math.abs(cover - painted) > .06) paint(true);
+}
+function layer(t, i) {
+  if (!ev || (EVENTS[ev.name].layer ?? -1) !== i) return;
+  const k = (t - ev.t) / EVENTS[ev.name].dur;
+  if (k < 0 || k > 1) return;
+  ctx.save(); ctx.globalAlpha = 1; EVENTS[ev.name].draw(t, k, ev); ctx.restore();
+}
+function snowfall(t) {
+  const k = snow ? (t - snow.t) / snow.dur : 0;
+  const n = Math.round(flakes.length * Math.max(snow ? ease(k) : 0, wx && wx.snow > .05 ? clamp(.3 + wx.snow * .45) : 0));
+  if (n < 1) return;
+  ctx.fillStyle = '#fff';
+  for (let i = 0; i < n; i++) {
+    const f = flakes[i], s = f.z * 3.1 * S * SPRITE;
+    const y = (f.y + t * f.z * .055) % 1.04 * H - s;
+    const x = ((f.x + 1e3 + rainX * .16 * f.z + Math.sin(t * .5 + f.p) * .008) % 1) * W;
+    ctx.globalAlpha = .3 + f.z * .45;
+    ctx.beginPath(); ctx.arc(x, y, s, 0, 7); ctx.fill();
+  }
+}
+
+// ---------- Horloge en verre dépoli, glissée derrière la première crête ----------
+const CLOCK_SIZE = .47;            // taille des chiffres (fraction de la hauteur de l'écran)
+const CLOCK_BASE = .064;           // enfoncement derrière la crête : plus grand = plus caché
+let glass = null, showClock = true, shownTime = '';
+
+function paintClock() {
+  const d = now(), two = n => String(n).padStart(2, '0');
+  const hh = two(d.getHours()), mm = two(d.getMinutes());
+  shownTime = hh + mm;
+  const fs = Math.min(H * CLOCK_SIZE, W * .3), font = `600 ${fs}px Horloge, "Segoe UI Semibold", sans-serif`;
+  const pad = Math.ceil(fs * .12), probe = sky.getContext('2d');
+  probe.font = font;
+  // chaque chiffre occupe une case de même largeur, centré sur son encre
+  const ink = ch => { const m = probe.measureText(ch); return { l: -m.actualBoundingBoxLeft, r: m.actualBoundingBoxRight }; };
+  const cell = Math.max(...[...'0123456789'].map(ch => { const k = ink(ch); return k.r - k.l; })) + fs * .045;
+  const c = fs * .27, a = cell * 2, b = a;
+  const glyphs = [...hh + ':' + mm].map((ch, i) => {
+    const k = ink(ch), mid = i < 2 ? cell * (i + .5) : i === 2 ? a + c / 2 : a + c + cell * (i - 2.5);
+    return { ch, x: pad + mid - (k.l + k.r) / 2, up: i === 2 ? fs * .085 : 0 };
+  });
+  const w = Math.ceil(a + b + c + pad * 2), h = Math.ceil(fs * .75 + pad * 2);
+  const X = Math.round((W - w) / 2), Y = Math.round(ridges[0].y + ridges[0].amp + fs * CLOCK_BASE - h + pad);
+  const text = (x, dx = 0, dy = 0) => {
+    x.font = font; x.textBaseline = 'alphabetic';
+    const y = h - pad + dy;
+    for (const q of glyphs) x.fillText(q.ch, q.x + dx, y - q.up);
+  };
+
+  // le ciel, très flou, vu à travers le verre
+  const tiny = canvas(40, 16), tx = tiny.getContext('2d');
+  tx.drawImage(sky, X, Y, w, h, 0, 0, 40, 16);
+  const body = canvas(w, h), g = body.getContext('2d');
+  text(g);
+  g.globalCompositeOperation = 'source-in';
+  g.imageSmoothingQuality = 'high'; g.drawImage(tiny, 0, 0, w, h);
+  g.globalCompositeOperation = 'source-atop';
+  const dark = colours[7], tint = mix([255, 255, 255], [178, 204, 255], dark), milk = g.createLinearGradient(0, pad, 0, h - pad);
+  milk.addColorStop(0, rgb(tint, .62 - dark * .14));
+  milk.addColorStop(1, rgb(tint, .34 - dark * .1));
+  g.fillStyle = milk; g.fillRect(0, 0, w, h);
+
+  // reflets : ce qui dépasse quand on décale les chiffres donne le bord du verre
+  const rim = (dx, dy, blur, colour) => {
+    const e = canvas(w, h), x = e.getContext('2d');
+    x.fillStyle = colour; x.fillRect(0, 0, w, h);
+    x.globalCompositeOperation = 'destination-out';
+    if (blur) { x.shadowColor = '#000'; x.shadowBlur = blur; }
+    text(x, dx, dy);
+    g.drawImage(e, 0, 0);
+  };
+  const u = fs / 500;
+  rim(0, 0, 46 * u, 'rgba(255,255,255,.34)');                          // halo intérieur, le verre s'éclaire au bord
+  rim(-5 * u, -7 * u, 20 * u, `rgba(30,45,95,${.1 + dark * .06})`);    // légère épaisseur en bas à droite
+  rim(-1.6 * u, -1.8 * u, 0, 'rgba(255,255,255,.6)');
+  rim(1.9 * u, 2.3 * u, 0, 'rgba(255,255,255,.95)');                   // arête nette en haut à gauche
+
+  // date au-dessus, puis ombre portée légère
+  const ds = fs * (W < H ? .15 : .098), top = Math.ceil(ds * 1.5);
+  const out = canvas(w, h + top), o = out.getContext('2d');
+  o.shadowColor = `rgba(8,14,40,${.22 + dark * .2})`; o.shadowBlur = 34 * u; o.shadowOffsetY = 10 * u;
+  o.drawImage(body, 0, top);
+  o.shadowBlur = 12 * u; o.shadowOffsetY = 2 * u;
+  o.font = `600 ${ds}px Horloge, "Segoe UI Semibold", sans-serif`; o.textAlign = 'center';
+  o.fillStyle = 'rgba(255,255,255,.88)';
+  o.fillText(d.toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' }) + (wx && wx.temp !== null ? ` · ${Math.round(wx.temp) || 0}°` : ''), w / 2, top + pad - ds * .55);
+  glass = { cv: out, x: X, y: Y - top };
+}
+function drawClock() {
+  if (!showClock) return;
+  const d = now();
+  if (String(d.getHours()).padStart(2, '0') + String(d.getMinutes()).padStart(2, '0') !== shownTime) paintClock();
+  ctx.globalAlpha = 1; ctx.drawImage(glass.cv, glass.x, glass.y);
+}
+new FontFace('Horloge', 'url(https://cdn.jsdelivr.net/npm/@fontsource/figtree@6.0.0/files/figtree-latin-600-normal.woff2)', { weight: '600' }).load()
+  .then(f => { document.fonts.add(f); paintClock(); }).catch(() => {});
+
+build(); fetchMeteo();
+setInterval(() => { if (!lapse) paint(true); }, 30000);
+let due = 0;
+requestAnimationFrame(function loop(ms) {
+  requestAnimationFrame(loop);
+  const busy = ev || snow || lapse, step = 1000 / (eco ? ECO_FPS[busy ? 1 : 0] : busy ? EVENT_FPS : FPS);
+  if (ms < due - 1.5) return;
+  due = Math.max(due + step, ms);
+  if (lapse) {                                      // touche T : 24 h en 90 s
+    shift = (ms - lapse) * 960;
+    if (ms - lapse > 9e4) { lapse = null; shift = 0; }
+    if (!lapse || !queue.length) paint(true);
+  }
+  if (queue.length) paintPart(queue.shift());
+  frame(ms / 1000);
+});
+</script>
+</body>
+</html>
